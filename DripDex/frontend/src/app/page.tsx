@@ -388,3 +388,270 @@ export default function Home() {
 
           <div className="filters">
             <input
+              placeholder="Describe la prenda que buscas"
+              value={query}
+              onChange={(e) => Q(e.target.value)}
+            />
+            <button
+              className="solid"
+              onClick={searchStores}
+              disabled={searchingStores}
+            >
+              {searchingStores ? 'Buscando…' : 'Buscar en tiendas'}
+            </button>
+          </div>
+
+          {storeResults.length > 0 && (
+            <>
+              <h2>Resultados en tiendas</h2>
+              <div className="grid" style={{ marginBottom: 20 }}>
+                {storeResults.map((item, i) => (
+                  <a
+                    className="card cardbody"
+                    key={i}
+                    href={item.url || item.link || '#'}
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    <b>{item.title || item.nombre}</b>
+                    {item.price && <div className="muted">{item.price}</div>}
+                  </a>
+                ))}
+              </div>
+            </>
+          )}
+
+          <div className="grid">
+            {items
+              .filter(
+                (x) =>
+                  query &&
+                  query
+                    .toLowerCase()
+                    .split(' ')
+                    .some((w) => w.length > 3 && x.nombre.toLowerCase().includes(w))
+              )
+              .map((x) => (
+                <div className="card cardbody" key={x.id}>
+                  Ya tienes algo parecido: <b>{x.nombre}</b>
+                </div>
+              ))}
+          </div>
+
+          <h2>Combina con tus prendas</h2>
+          <div className="grid">
+            {items.map((x) => (
+              <div className="card cardbody" key={x.id}>
+                <b>{x.nombre}</b>
+                <div className="muted">
+                  Combina con:{' '}
+                  {items
+                    .filter((y) => y.id !== x.id && matches(x, y))
+                    .slice(0, 4)
+                    .map((y) => y.nombre)
+                    .join(', ') || '—'}
+                </div>
+              </div>
+            ))}
+          </div>
+        </>
+      )}
+
+      <div className="closetnav">
+        {[
+          ['closet', 'Clóset'],
+          ['outfits', 'Outfits'],
+          ['stats', 'Datos'],
+          ['buy', 'Compra'],
+        ].map(([i, l]) => (
+          <button key={i} onClick={() => setTab(i)}>
+            <Shirt size={19} />
+            {l}
+          </button>
+        ))}
+      </div>
+
+      {notice && (
+        <div
+          onClick={() => N('')}
+          style={{
+            position: 'fixed',
+            bottom: 75,
+            right: 20,
+            background: '#20201f',
+            color: 'white',
+            padding: '12px 18px',
+            borderRadius: 12,
+            zIndex: 7,
+          }}
+        >
+          {notice}
+        </div>
+      )}
+
+      {editing && (
+        <div className="modalback" onClick={() => E(null)}>
+          <form
+            className="modal"
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={submit}
+          >
+            <div className="row spread">
+              <h2>
+                {editing.nombre === 'Nueva prenda'
+                  ? 'Añadir prenda'
+                  : 'Editar prenda'}
+              </h2>
+              <button
+                type="button"
+                className="smallbtn"
+                onClick={() => E(null)}
+              >
+                <X />
+              </button>
+            </div>
+            <div
+              className="photo"
+              style={{ borderRadius: 12, marginBottom: 14, position: 'relative' }}
+            >
+              {editing.imagen_url ? (
+                <img src={editing.imagen_url} alt="prenda" />
+              ) : (
+                <Camera />
+              )}
+              {busy && <span>Procesando imagen…</span>}
+            </div>
+            <div className="row" style={{ marginBottom: 14 }}>
+              <label className="smallbtn">
+                Cámara o galería
+                <input
+                  hidden
+                  type="file"
+                  accept="image/*"
+                  capture="environment"
+                  onChange={(e) => image(e.target.files?.[0])}
+                />
+              </label>
+              {editing.imagen_url && (
+                <button
+                  className="smallbtn"
+                  type="button"
+                  onClick={() => E({ ...editing, imagen_url: '' })}
+                >
+                  Quitar foto
+                </button>
+              )}
+            </div>
+            <div className="formgrid">
+              <label className="fieldwrap">
+                Nombre
+                <input
+                  className="field"
+                  required
+                  value={editing.nombre}
+                  onChange={(e) => E({ ...editing, nombre: e.target.value })}
+                />
+              </label>
+              <label className="fieldwrap">
+                Categoría
+                <select
+                  className="field"
+                  value={editing.categoria}
+                  onChange={(e) => E({ ...editing, categoria: e.target.value })}
+                >
+                  {cats.map((c) => (
+                    <option key={c}>{c}</option>
+                  ))}
+                </select>
+              </label>
+              <label className="fieldwrap">
+                Color
+                <input
+                  className="field"
+                  value={editing.color_nombre}
+                  onChange={(e) =>
+                    E({ ...editing, color_nombre: e.target.value })
+                  }
+                />
+              </label>
+              <label className="fieldwrap">
+                Color HEX
+                <input
+                  className="field"
+                  type="color"
+                  value={editing.color_hex}
+                  onChange={(e) => E({ ...editing, color_hex: e.target.value })}
+                />
+              </label>
+              <label className="fieldwrap">
+                Precio
+                <input
+                  className="field"
+                  type="number"
+                  min="0"
+                  step=".01"
+                  value={editing.precio}
+                  onChange={(e) => E({ ...editing, precio: +e.target.value })}
+                />
+              </label>
+              <label className="fieldwrap">
+                Estado
+                <select
+                  className="field"
+                  value={editing.estado}
+                  onChange={(e) => E({ ...editing, estado: e.target.value })}
+                >
+                  <option value="en_closet">En clóset</option>
+                  <option value="en_lavadora">En lavadora</option>
+                  <option value="prestada">Prestada</option>
+                </select>
+              </label>
+              <label className="fieldwrap full">
+                Tags
+                <input
+                  className="field"
+                  value={editing.tags.join(', ')}
+                  onChange={(e) =>
+                    E({
+                      ...editing,
+                      tags: e.target.value
+                        .split(',')
+                        .map((t) => t.trim())
+                        .filter(Boolean),
+                    })
+                  }
+                />
+              </label>
+              <label className="fieldwrap full">
+                Notas
+                <textarea
+                  className="field"
+                  value={editing.notas || ''}
+                  onChange={(e) => E({ ...editing, notas: e.target.value })}
+                />
+              </label>
+            </div>
+            <div className="row spread" style={{ marginTop: 18 }}>
+              {items.some((x) => x.id === editing.id) && (
+                <button
+                  type="button"
+                  className="smallbtn"
+                  onClick={async () => {
+                    await removeGarment(editing.id);
+                    setItems(await listGarments());
+                    E(null);
+                  }}
+                >
+                  <Trash2 size={17} /> Eliminar
+                </button>
+              )}
+              <button className="solid" disabled={busy}>
+                Guardar prenda
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+    </main>
+  );
+}
