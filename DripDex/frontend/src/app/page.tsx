@@ -109,25 +109,31 @@ export default function Home() {
     N('Prenda guardada');
   }
 
-  async function searchStores() {
-    if (!query.trim()) return N('Describe la prenda que buscas');
-    const apiUrl = process.env.NEXT_PUBLIC_API_URL?.replace(/\/$/, '');
-    if (!apiUrl) return N('Falta configurar NEXT_PUBLIC_API_URL en Vercel');
+async function searchStores() {
+  if (!query.trim()) return N('Describe la prenda que buscas');
+  const apiUrl = process.env.NEXT_PUBLIC_API_URL?.replace(/\/$/, '');
+  if (!apiUrl) return N('Falta configurar NEXT_PUBLIC_API_URL en Vercel');
 
-    setSearchingStores(true);
-    try {
-      const res = await fetch(`${apiUrl}/api/search?q=${encodeURIComponent(query)}`);
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = await res.json();
-      const results = Array.isArray(data) ? data : data.results || [];
-      setStoreResults(results);
-      if (!results.length) N('No se encontraron resultados en tiendas');
-    } catch {
-      N('No se pudo conectar con el backend');
-    } finally {
-      setSearchingStores(false);
-    }
+  setSearchingStores(true);
+  try {
+    const res = await fetch(`${apiUrl}/search`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ query }),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    const results = Array.isArray(data)
+      ? data
+      : data.results || data.items || [];
+    setStoreResults(results);
+    if (!results.length) N('No se encontraron resultados en tiendas');
+  } catch {
+    N('No se pudo conectar con el backend');
+  } finally {
+    setSearchingStores(false);
   }
+}
 
   return (
     <main className="shell">
