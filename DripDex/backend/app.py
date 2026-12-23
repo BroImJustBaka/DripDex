@@ -14,7 +14,7 @@ from fastapi.responses import Response
 from PIL import Image, ImageEnhance, ImageOps
 from pydantic import BaseModel, Field
 
-app = FastAPI(title='DripDex API', version='1.1.0')
+app = FastAPI(title='DripDex API', version='1.1.1')
 
 # ALLOWED_ORIGINS=* es intencional mientras se depura con previews de Vercel.
 # Para restringir en producción: ALLOWED_ORIGIN_REGEX=https://.*\.vercel\.app
@@ -162,18 +162,24 @@ def search_text(description: str) -> list[dict]:
 
 
 @app.post('/search')
-def search(body: SearchRequest):
+def search(body: SearchRequest, response: Response):
     description = body.description.strip()
     if not description:
         raise HTTPException(422, 'Describe la prenda que buscas')
 
+    # X-Search-Source dice qué buscador respondió y por qué no fue Serper.
+    reason = 'falta SERPER_API_KEY'
     if os.getenv('SERPER_API_KEY'):
         try:
             if results := search_serper(description):
+                response.headers['X-Search-Source'] = 'serper'
                 return results
-            print('/search (serper): sin resultados de las tiendas', flush=True)
+            reason = 'serper sin resultados de las tiendas'
+            print(f'/search: {reason}', flush=True)
         except Exception as e:
-            log_error('/search (serper)', e)
+            reason = log_error('/search (serper)', e)
+    reason = ' '.join(reason.split()).encode('ascii', 'replace').decode()
+    response.headers['X-Search-Source'] = f'gratuito ({reason[:300]})'
 
     # Sin clave, o si Serper falla: buscadores gratuitos, inestables desde Render.
     with ThreadPoolExecutor(len(STORES)) as pool:
