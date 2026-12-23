@@ -479,6 +479,84 @@ export async function exportCloset(items: Garment[]) {
   setTimeout(() => URL.revokeObjectURL(link.href), 10000);
 }
 
+const UUID = /^[\da-f]{8}(-[\da-f]{4}){3}-[\da-f]{12}$/i;
+
+/** Deja solo campos conocidos y válidos: el archivo pudo editarse a mano. */
+function cleanGarment(raw: Partial<Garment>): Garment | null {
+  if (!raw || typeof raw.nombre !== 'string' || !UUID.test(raw.id || '')) return null;
+  const text = (v: unknown) => (typeof v === 'string' ? v : '');
+  const list = (v: unknown) =>
+    Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [];
+  const amount = (v: unknown) => Math.max(0, Number(v) || 0);
+  const date = (v: unknown) => (Date.parse(text(v)) ? new Date(text(v)).toISOString() : null);
+  return {
+    id: raw.id!,
+    nombre: raw.nombre,
+    categoria: Object.hasOwn(CATEGORIES, text(raw.categoria)) ? raw.categoria! : 'otro',
+    color_nombre: text(raw.color_nombre),
+    color_hex: /^#[\da-f]{6}$/i.test(text(raw.color_hex)) ? raw.color_hex! : DEFAULT_HEX,
+    temporada: list(raw.temporada),
+    ocasion: list(raw.ocasion),
+    tags: list(raw.tags),
+    estado: Object.hasOwn(STATES, text(raw.estado)) ? raw.estado! : 'en_closet',
+    prestada_a: text(raw.prestada_a) || null,
+    precio: amount(raw.precio),
+    veces_usada: Math.floor(amount(raw.veces_usada)),
+    ultimo_uso: date(raw.ultimo_uso),
+    imagen_url: /^(data:image\/(webp|png|jpeg);base64,|https:\/\/)/.test(text(raw.imagen_url))
+      ? raw.imagen_url!
+      : '',
+    imagen_origen: [CUTOUT, 'tienda_web'].includes(text(raw.imagen_origen))
+      ? raw.imagen_origen!
+      : 'galeria',
+    tienda_url: /^https?:\/\//.test(text(raw.tienda_url)) ? raw.tienda_url : null,
+    notas: text(raw.notas) || null,
+    created_at: date(raw.created_at) || new Date().toISOString(),
+  };
+}
+
+/** Carga un archivo de "Descargar copia". Lo que ya está en el clóset no se toca. */
+export async function restoreCloset(
+  file: File,
+  items: Garment[],
+  onProgress: (done: number, total: number) => void
+): Promise<number> {
+  let copy: { prendas?: Partial<Garment>[]; outfits?: Outfit[] } | null = null;
+  try {
+    copy = JSON.parse(await file.text());
+  } catch {
+    // Se avisa abajo, igual que con un JSON de otra cosa.
+  }
+  if (!Array.isArray(copy?.prendas)) throw new Error('ese archivo no es una copia de DripDex');
+  const have = new Set(items.map((g) => g.id));
+  const rows = copy.prendas
+    .map(cleanGarment)
+    .filter((g): g is Garment => !!g && !have.has(g.id));
+  let done = 0;
+  for (const g of rows) {
+    onProgress(done, rows.length);
+    await saveGarment(g);
+    done++;
+  }
+  const saved = new Set((await listOutfits()).map((o) => o.id));
+  for (const o of Array.isArray(copy.outfits) ? copy.outfits : []) {
+    if (!UUID.test(o?.id) || saved.has(o.id) || !Array.isArray(o.piezas)) continue;
+    await saveOutfit({
+      id: o.id,
+      nombre: String(o.nombre),
+      piezas: o.piezas.map((p) => ({
+        key: String(p.key),
+        id: String(p.id),
+        x: Number(p.x) || 0,
+        y: Number(p.y) || 0,
+        w: Number(p.w) || 30,
+      })),
+      created_at: Date.parse(o.created_at) ? o.created_at : new Date().toISOString(),
+    });
+  }
+  return done;
+}
+
 /** Recorte cuadrado al centro, para la foto de perfil. */
 export async function squareImage(file: Blob): Promise<string> {
   const bitmap = await createImageBitmap(file);

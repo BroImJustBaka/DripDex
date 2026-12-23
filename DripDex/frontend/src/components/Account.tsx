@@ -9,6 +9,7 @@ import {
   listPhotos,
   passwordClient,
   pieces,
+  restoreCloset,
   squareImage,
   supabase,
   uploadPhoto,
@@ -23,6 +24,7 @@ type Props = {
   onView: (patch: Partial<View>) => void;
   onAuth: (m: AuthMode) => void;
   notify: Notify;
+  onRestored: () => Promise<void>;
 };
 
 /** Formulario con su propio estado de espera y error. */
@@ -473,8 +475,25 @@ function DeleteAccount({ user, notify }: { user: User; notify: Notify }) {
   );
 }
 
-export default function Account({ user, items, view, onView, onAuth, notify }: Props) {
+export default function Account({ user, items, view, onView, onAuth, notify, onRestored }: Props) {
   const [since, setSince] = useState('');
+  const [restoring, setRestoring] = useState('');
+  const [restoreError, setRestoreError] = useState('');
+
+  async function restore(file: File) {
+    setRestoreError('');
+    setRestoring('Leyendo…');
+    try {
+      const count = await restoreCloset(file, items, (n, all) => setRestoring(`${n} de ${all}`));
+      notify(count ? `Se recuperaron ${pieces(count)}` : 'Todo lo de esa copia ya está en tu clóset');
+    } catch (e) {
+      setRestoreError(explain(e));
+    }
+    // También tras un error: lo que alcanzó a guardarse debe verse.
+    await onRestored();
+    setRestoring('');
+  }
+
   useEffect(() => {
     if (user) {
       setSince(
@@ -490,9 +509,30 @@ export default function Account({ user, items, view, onView, onAuth, notify }: P
         {(busy) => (
           <>
             <p className="note">Un archivo con tus prendas, fotos y outfits, para tener una copia.</p>
-            <button className="button" disabled={busy || !items.length}>
-              {busy ? 'Preparando…' : 'Descargar copia'}
-            </button>
+            <div className="row">
+              <button className="button" disabled={busy || !items.length}>
+                {busy ? 'Preparando…' : 'Descargar copia'}
+              </button>
+              <label className={`button${restoring ? ' disabled' : ''}`}>
+                {restoring || 'Restaurar copia'}
+                <input
+                  type="file"
+                  accept=".json,application/json"
+                  className="sr-only"
+                  disabled={!!restoring}
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    e.target.value = '';
+                    if (file) restore(file);
+                  }}
+                />
+              </label>
+            </div>
+            {restoreError && (
+              <p className="form-error" role="alert">
+                {restoreError}
+              </p>
+            )}
           </>
         )}
       </Form>

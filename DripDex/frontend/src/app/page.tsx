@@ -426,6 +426,7 @@ export default function Home() {
                 view={view}
                 onView={setView}
                 onAuth={setAuth}
+                onRestored={load}
                 notify={notify}
               />
             )}
