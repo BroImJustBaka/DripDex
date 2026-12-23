@@ -2,19 +2,22 @@ import base64
 import io
 import json
 import os
+import time
+from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from urllib.parse import urljoin, urlparse
 
 import httpx
+import jwt
 from ddgs import DDGS
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 from PIL import Image, ImageEnhance, ImageOps
 from pydantic import BaseModel, Field
 
-app = FastAPI(title='DripDex API', version='1.1.2')
+app = FastAPI(title='DripDex API', version='1.2.0')
 
 # ALLOWED_ORIGINS=* es intencional mientras se depura con previews de Vercel.
 # Para restringir en producción: ALLOWED_ORIGIN_REGEX=https://.*\.vercel\.app
@@ -70,6 +73,46 @@ def read_upload(image: UploadFile) -> bytes:
     if len(raw) > MAX_IMAGE_BYTES:
         raise HTTPException(413, 'La imagen supera 10 MB')
     return raw
+
+
+# Con SUPABASE_URL, los endpoints que gastan cuota exigen el JWT de una cuenta.
+SUPABASE_URL = os.getenv('SUPABASE_URL', '').rstrip('/')
+JWKS = (
+    jwt.PyJWKClient(f'{SUPABASE_URL}/auth/v1/.well-known/jwks.json', timeout=10)
+    if SUPABASE_URL else None
+)
+CALLS_PER_HOUR = 120
+calls: dict[str, deque] = defaultdict(deque)
+
+
+def require_user(authorization: str = Header('')) -> str | None:
+    if not JWKS:
+        return None
+    token = authorization.removeprefix('Bearer ').strip()
+    if not token:
+        raise HTTPException(401, 'Inicia sesión para usar esta función.')
+    try:
+        claims = jwt.decode(
+            token,
+            JWKS.get_signing_key_from_jwt(token).key,
+            algorithms=['ES256', 'RS256'],
+            audience='authenticated',
+            issuer=f'{SUPABASE_URL}/auth/v1',
+            options={'require': ['exp', 'sub']},
+        )
+    except jwt.PyJWKClientConnectionError as e:
+        log_error('la verificación de sesión', e)
+        raise HTTPException(503, 'No se pudo verificar tu sesión. Intenta de nuevo.') from e
+    except jwt.PyJWTError as e:
+        log_error('la verificación de sesión', e)
+        raise HTTPException(401, 'Inicia sesión de nuevo para usar esta función.') from e
+    recent, now = calls[claims['sub']], time.monotonic()
+    while recent and now - recent[0] > 3600:
+        recent.popleft()
+    if len(recent) >= CALLS_PER_HOUR:
+        raise HTTPException(429, 'Llegaste al límite por hora. Intenta más tarde.')
+    recent.append(now)
+    return claims['sub']
 
 
 class SearchRequest(BaseModel):
@@ -187,7 +230,7 @@ def search_text(description: str) -> list[dict]:
     ]
 
 
-@app.post('/search')
+@app.post('/search', dependencies=[Depends(require_user)])
 def search(body: SearchRequest, response: Response):
     description = body.description.strip()
     if not description:
@@ -222,7 +265,7 @@ def search(body: SearchRequest, response: Response):
         raise HTTPException(502, f'Error en búsqueda: {detail}') from e
 
 
-@app.post('/standardize')
+@app.post('/standardize', dependencies=[Depends(require_user)])
 def standardize(image: UploadFile = File(...), transparent: bool = Form(False)):
     """800x800 WEBP sobre #F5F5F5, o con fondo transparente si ya viene recortada."""
     raw = read_upload(image)
@@ -288,7 +331,7 @@ def ask_gemini(model: str, key: str, payload: dict) -> dict:
     return json.loads(''.join(p.get('text', '') for p in parts if not p.get('thought')))
 
 
-@app.post('/describe')
+@app.post('/describe', dependencies=[Depends(require_user)])
 def describe(image: UploadFile = File(...)):
     raw = read_upload(image)
     key = os.getenv('GEMINI_API_KEY')

@@ -6,10 +6,11 @@ import {
   Outfit,
   Piece,
   listOutfits,
+  removeOutfit,
+  saveOutfit,
   pieces as countPieces,
   placePiece,
   usedToday,
-  writeOutfits,
 } from '@/lib/data';
 import { Notify, Photo } from './ui';
 
@@ -43,20 +44,33 @@ export default function Outfits({ items, onWear, onAdd, notify }: Props) {
   const [board, setBoard] = useState<Piece[]>([]);
   const [selected, setSelected] = useState<string | null>(null);
 
-  useEffect(() => setOutfits(listOutfits()), []);
+  // Cada recarga del clóset trae también los outfits hechos en otro dispositivo.
+  useEffect(() => {
+    let current = true;
+    listOutfits()
+      .then((rows) => current && setOutfits(rows))
+      .catch((e) => {
+        console.error('No se pudieron abrir los outfits:', e);
+        if (current) notify('No se pudieron abrir tus outfits. Revisa tu conexión.');
+      });
+    return () => {
+      current = false;
+    };
+  }, [items, notify]);
 
   const byId = new Map(items.map((g) => [g.id, g] as const));
   // Una prenda eliminada del clóset deja de aparecer en los outfits.
   const visible = board.filter((p) => byId.has(p.id));
   const worn = items.filter((g) => visible.some((p) => p.id === g.id));
 
-  function store(next: Outfit[]) {
+  async function apply(change: () => Promise<unknown>) {
     try {
-      writeOutfits(next);
-      setOutfits(next);
+      await change();
+      setOutfits(await listOutfits());
       return true;
-    } catch {
-      notify('No hay espacio en este navegador para guardar el outfit');
+    } catch (e) {
+      console.error('No se pudo guardar el outfit:', e);
+      notify('No se pudo guardar el outfit. Intenta de nuevo.');
       return false;
     }
   }
@@ -119,7 +133,7 @@ export default function Outfits({ items, onWear, onAdd, notify }: Props) {
     e.preventDefault();
   }
 
-  function save(e: React.FormEvent) {
+  async function save(e: React.FormEvent) {
     e.preventDefault();
     const previous = outfits.find((o) => o.id === current);
     const outfit: Outfit = {
@@ -128,20 +142,16 @@ export default function Outfits({ items, onWear, onAdd, notify }: Props) {
       piezas: visible,
       created_at: previous?.created_at || new Date().toISOString(),
     };
-    const next = previous
-      ? outfits.map((o) => (o.id === outfit.id ? outfit : o))
-      : [outfit, ...outfits];
-    if (store(next)) {
+    if (await apply(() => saveOutfit(outfit))) {
       setCurrent(outfit.id);
       notify(previous ? 'Outfit actualizado' : 'Outfit guardado');
     }
   }
 
-  function erase(outfit: Outfit) {
-    const before = outfits;
-    if (!store(outfits.filter((o) => o.id !== outfit.id))) return;
+  async function erase(outfit: Outfit) {
+    if (!(await apply(() => removeOutfit(outfit.id)))) return;
     if (current === outfit.id) clear();
-    notify(`Se eliminó "${outfit.nombre}"`, () => store(before));
+    notify(`Se eliminó "${outfit.nombre}"`, () => apply(() => saveOutfit(outfit)));
   }
 
   if (!items.length) {

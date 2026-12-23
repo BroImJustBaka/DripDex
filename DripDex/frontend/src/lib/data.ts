@@ -1,4 +1,4 @@
-import { createClient } from '@supabase/supabase-js';
+import { SupabaseClient, createClient } from '@supabase/supabase-js';
 
 export type Garment = {
   id: string;
@@ -52,49 +52,228 @@ const DEFAULT_HEX = '#888888';
 
 const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
 const key = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
-export const supabase = url && key ? createClient(url, key) : null;
 
-/**
- * Supabase solo se usa con sesión iniciada. Sin sesión, RLS responde una lista
- * vacía sin error, y la app creía que el clóset no tenía prendas.
- */
-async function remote() {
-  if (!supabase) return null;
-  const { data } = await supabase.auth.getSession();
-  return data.session ? supabase : null;
+/** Lo que traía el enlace del correo. Se lee antes de que Supabase limpie la URL. */
+export const linkParams = new URLSearchParams(
+  typeof window === 'undefined' ? '' : window.location.hash.slice(1)
+);
+
+export const SESSION_KEY = 'dripdex-sesion';
+export const supabase =
+  url && key ? createClient(url, key, { auth: { storageKey: SESSION_KEY } }) : null;
+
+/** Cliente sin memoria, para comprobar la contraseña sin tocar la sesión abierta. */
+export const passwordClient = () =>
+  createClient(url!, key!, {
+    auth: {
+      persistSession: false,
+      autoRefreshToken: false,
+      detectSessionInUrl: false,
+      storageKey: 'dripdex-comprobar',
+    },
+  });
+
+/** Dueño de los datos: el id de la cuenta, o null para guardar solo en este navegador. */
+let owner: string | null = null;
+export function setOwner(id: string | null) {
+  if (owner === id) return;
+  owner = id;
+  photoPaths.clear();
+  unloaded.clear();
+}
+
+function openStore(name: string, storeName: string, options?: IDBObjectStoreParameters) {
+  let opening: Promise<IDBDatabase> | null = null;
+  const open = () =>
+    (opening ??= new Promise<IDBDatabase>((resolve, reject) => {
+      const req = indexedDB.open(name, 1);
+      req.onupgradeneeded = () => req.result.createObjectStore(storeName, options);
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    }).catch((e) => {
+      opening = null;
+      throw e;
+    }));
+  return async <T>(
+    mode: IDBTransactionMode,
+    run: (s: IDBObjectStore) => IDBRequest<T> | void
+  ): Promise<T | undefined> => {
+    const db = await open();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(storeName, mode);
+      const req = run(tx.objectStore(storeName));
+      tx.oncomplete = () => resolve(req ? req.result : undefined);
+      tx.onerror = tx.onabort = () => reject(tx.error);
+    });
+  };
 }
 
 // IndexedDB y no localStorage: las fotos llenarían sus 5 MB con unas decenas de prendas.
-const LEGACY_ITEMS = 'micloset-items';
-let dbPromise: Promise<IDBDatabase> | null = null;
+const local = openStore('dripdex', 'prendas', { keyPath: 'id' });
+/** Copia de la cuenta en este dispositivo: abre rápido y sin conexión. Se borra al salir. */
+const cache = openStore('dripdex-cache', 'kv');
 
-function openDb(): Promise<IDBDatabase> {
-  dbPromise ??= new Promise<IDBDatabase>((resolve, reject) => {
-    const req = indexedDB.open('dripdex', 1);
-    req.onupgradeneeded = () => req.result.createObjectStore('prendas', { keyPath: 'id' });
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
-  }).catch((e) => {
-    dbPromise = null;
-    throw e;
+const readCache = <T>(k: string) =>
+  cache<T>('readonly', (s) => s.get(k)).catch(() => undefined);
+const writeCache = (k: string, value: unknown) =>
+  cache('readwrite', (s) => {
+    s.put(value, k);
+  }).catch(() => {});
+export const clearCache = () =>
+  cache('readwrite', (s) => {
+    s.clear();
+  }).catch(() => {});
+
+/* Fotos en la nube: la tabla guarda la ruta y el archivo vive en un bucket privado. */
+
+const BUCKET = 'prendas-images';
+const photoPaths = new Map<string, string>();
+/** Prendas cuya foto existe en la nube pero no se pudo descargar: no hay que borrarla. */
+const unloaded = new Set<string>();
+const isPath = (s?: string | null): s is string => !!s && !/^(data|https?|blob):/.test(s);
+const photoKey = (path: string) => `foto:${path}`;
+
+async function toDataUrl(source: string): Promise<string> {
+  const res = await fetch(source);
+  if (!res.ok) throw new Error('No se pudo descargar la foto');
+  const blob = await res.blob();
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result as string);
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(blob);
   });
-  return dbPromise;
 }
 
-async function store<T>(
-  mode: IDBTransactionMode,
-  run: (s: IDBObjectStore) => IDBRequest<T> | void
-): Promise<T | undefined> {
-  const db = await openDb();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction('prendas', mode);
-    const req = run(tx.objectStore('prendas'));
-    tx.oncomplete = () => resolve(req ? req.result : undefined);
-    tx.onerror = tx.onabort = () => reject(tx.error);
+function decodeDataUrl(dataUrl: string): Blob {
+  const [head, body] = dataUrl.split(',');
+  const bytes = Uint8Array.from(atob(body), (c) => c.charCodeAt(0));
+  return new Blob([bytes], { type: head.slice(5).split(';')[0] });
+}
+
+export async function uploadPhoto(db: SupabaseClient, uid: string, name: string, dataUrl: string) {
+  const blob = decodeDataUrl(dataUrl);
+  const path = `${uid}/${name}-${Date.now()}.${blob.type.split('/')[1]}`;
+  const { error } = await db.storage
+    .from(BUCKET)
+    .upload(path, blob, { contentType: blob.type, cacheControl: '31536000' });
+  if (error) throw error;
+  await writeCache(photoKey(path), dataUrl);
+  return path;
+}
+
+export async function deletePhotos(paths: string[]) {
+  const own = paths.filter(isPath);
+  if (!own.length) return;
+  cache('readwrite', (s) => own.forEach((p) => s.delete(photoKey(p)))).catch(() => {});
+  const { error } = await supabase!.storage.from(BUCKET).remove(own);
+  if (error) console.warn('No se pudo borrar una foto:', error);
+}
+
+export async function listPhotos(uid: string): Promise<string[]> {
+  const { data } = await supabase!.storage.from(BUCKET).list(uid, { limit: 1000 });
+  return (data || []).map((f) => `${uid}/${f.name}`);
+}
+
+/** Resuelve rutas a imágenes: del dispositivo si ya están, o con un enlace temporal. */
+export async function resolvePhotos(paths: string[]): Promise<Map<string, string>> {
+  const found = new Map<string, string>();
+  await Promise.all(
+    paths.map(async (p) => {
+      const saved = await readCache<string>(photoKey(p));
+      if (saved) found.set(p, saved);
+    })
+  );
+  const missing = paths.filter((p) => !found.has(p));
+  if (missing.length && supabase) {
+    const { data } = await supabase.storage.from(BUCKET).createSignedUrls(missing, 3600);
+    const links: [string, string][] = [];
+    data?.forEach((d) => d.path && d.signedUrl && links.push([d.path, d.signedUrl]));
+    links.forEach(([p, link]) => found.set(p, link));
+    const holder = owner;
+    // Se guardan de a poco para la próxima vez, sin retrasar la pantalla.
+    (async () => {
+      for (const [p, link] of links) {
+        const dataUrl = await toDataUrl(link).catch(() => null);
+        if (owner !== holder) return;
+        if (dataUrl) await writeCache(photoKey(p), dataUrl);
+      }
+    })();
+  }
+  return found;
+}
+
+const COLUMNS =
+  'id,nombre,categoria,color_nombre,color_hex,temporada,ocasion,tags,estado,prestada_a,precio,veces_usada,ultimo_uso,imagen_url,imagen_origen,tienda_url,notas,created_at';
+
+async function listCloud(uid: string): Promise<{ rows: Garment[]; offline: boolean }> {
+  // Sin red no tiene caso esperar los reintentos: se abre la copia del dispositivo.
+  const { data, error } = navigator.onLine
+    ? await supabase!.from('prendas').select(COLUMNS).order('created_at', { ascending: false })
+    : { data: null, error: new Error('Sin conexión') };
+  const rows = error
+    ? await readCache<Garment[]>(`filas:${uid}`)
+    : (data as unknown as Garment[]);
+  if (!rows) throw error;
+  if (!error) {
+    await writeCache(`filas:${uid}`, rows);
+    // Deja también los outfits en el dispositivo, para abrirlos sin conexión.
+    listOutfits().catch(() => {});
+  }
+  const photos = await resolvePhotos(rows.map((r) => r.imagen_url).filter(isPath));
+  if (owner !== uid) throw new Error('La cuenta cambió durante la carga');
+  return {
+    offline: !!error,
+    rows: rows.map((r) => {
+      if (!isPath(r.imagen_url)) return { ...r, imagen_url: r.imagen_url || '' };
+      const photo = photos.get(r.imagen_url) || '';
+      photoPaths.set(r.id, r.imagen_url);
+      if (photo) unloaded.delete(r.id);
+      else unloaded.add(r.id);
+      return { ...r, imagen_url: photo };
+    }),
+  };
+}
+
+async function saveCloud(uid: string, g: Garment) {
+  const db = supabase!;
+  const old = photoPaths.get(g.id);
+  let path = old || '';
+  if (g.imagen_url.startsWith('data:')) {
+    const same = old && (await readCache<string>(photoKey(old))) === g.imagen_url;
+    if (!same) path = await uploadPhoto(db, uid, g.id, g.imagen_url);
+  } else if (!g.imagen_url && !unloaded.has(g.id)) {
+    path = '';
+  } else if (g.imagen_url && !old) {
+    path = g.imagen_url;
+  }
+  const row: Record<string, unknown> = {};
+  COLUMNS.split(',').forEach((c) => (row[c] = g[c as keyof Garment] ?? null));
+  // Las prendas de versiones anteriores pueden traer campos vacíos que la tabla rechaza.
+  Object.assign(row, {
+    user_id: uid,
+    imagen_url: path,
+    imagen_origen: g.imagen_origen || null,
+    temporada: g.temporada || [],
+    ocasion: g.ocasion || [],
+    tags: g.tags || [],
+    precio: Number(g.precio) || 0,
+    veces_usada: g.veces_usada || 0,
+    ultimo_uso: g.ultimo_uso || null,
   });
+  const { error } = await db.from('prendas').upsert(row);
+  if (error) {
+    if (path && path !== old) deletePhotos([path]);
+    throw error;
+  }
+  unloaded.delete(g.id);
+  if (isPath(path)) photoPaths.set(g.id, path);
+  else photoPaths.delete(g.id);
+  if (old && old !== path) deletePhotos([old]);
 }
 
 /** Pasa a IndexedDB las prendas guardadas con el nombre anterior de la app. */
+const LEGACY_ITEMS = 'micloset-items';
 async function migrateLegacy() {
   const saved = localStorage.getItem(LEGACY_ITEMS);
   if (!saved) return;
@@ -104,7 +283,7 @@ async function migrateLegacy() {
   } catch {
     return;
   }
-  await store('readwrite', (s) => {
+  await local('readwrite', (s) => {
     rows.forEach((r) =>
       s.put({
         ...r,
@@ -116,40 +295,68 @@ async function migrateLegacy() {
   localStorage.removeItem(LEGACY_ITEMS);
 }
 
-export async function listGarments(): Promise<Garment[]> {
-  const db = await remote();
-  if (db) {
-    const { data, error } = await db
-      .from('prendas')
-      .select('*')
-      .order('created_at', { ascending: false });
-    if (error) throw error;
-    return data as Garment[];
-  }
+async function listLocal(): Promise<Garment[]> {
   await migrateLegacy();
-  const rows = (await store<Garment[]>('readonly', (s) => s.getAll())) || [];
+  const rows = (await local<Garment[]>('readonly', (s) => s.getAll())) || [];
   return rows.sort((a, b) => b.created_at.localeCompare(a.created_at));
 }
 
+export async function listGarments(): Promise<{ rows: Garment[]; offline: boolean }> {
+  return owner ? listCloud(owner) : { rows: await listLocal(), offline: false };
+}
+
 export async function saveGarment(row: Garment) {
-  const db = await remote();
-  if (db) {
-    const { error } = await db.from('prendas').upsert(row);
-    if (error) throw error;
-    return;
-  }
-  await store('readwrite', (s) => s.put(row));
+  if (owner) return saveCloud(owner, row);
+  await local('readwrite', (s) => {
+    s.put(row);
+  });
   navigator.storage?.persist?.().catch(() => {});
 }
 
-export async function removeGarment(id: string) {
-  const db = await remote();
-  if (db) {
-    const { error } = await db.from('prendas').delete().eq('id', id);
-    if (error) throw error;
-    return;
+/** Devuelve la prenda con su foto completa, para poder deshacer. */
+export async function removeGarment(g: Garment): Promise<Garment> {
+  if (!owner) {
+    await local('readwrite', (s) => {
+      s.delete(g.id);
+    });
+    return g;
   }
-  await store('readwrite', (s) => s.delete(id));
+  const copy = /^https?:/.test(g.imagen_url)
+    ? { ...g, imagen_url: await toDataUrl(g.imagen_url).catch(() => '') }
+    : g;
+  const { error } = await supabase!.from('prendas').delete().eq('id', g.id);
+  if (error) throw error;
+  const path = photoPaths.get(g.id);
+  photoPaths.delete(g.id);
+  if (path) deletePhotos([path]);
+  return copy;
+}
+
+/** Prendas guardadas en este navegador antes de tener cuenta. */
+export const countLocal = () => listLocal().then((rows) => rows.length);
+
+/** Sube a la cuenta lo que estaba solo en este navegador. Cada prenda se quita de aquí
+ *  hasta que la nube confirma que la recibió, así que se puede reintentar. */
+export async function importLocal(onProgress: (done: number, total: number) => void) {
+  if (!owner) throw new Error('Inicia sesión para importar');
+  const uid = owner;
+  const rows = await listLocal();
+  let done = 0;
+  onProgress(0, rows.length);
+  for (const g of rows) {
+    await saveCloud(uid, g);
+    await local('readwrite', (s) => {
+      s.delete(g.id);
+    });
+    onProgress(++done, rows.length);
+  }
+  const outfits = localOutfits();
+  for (const o of outfits) {
+    await saveOutfit(o.id === 'anterior' ? { ...o, id: crypto.randomUUID() } : o);
+  }
+  localStorage.removeItem(OUTFITS);
+  localStorage.removeItem(LEGACY_OUTFIT);
+  return rows.length;
 }
 
 export function newGarment(partial: Partial<Garment>): Garment {
@@ -191,7 +398,7 @@ export function placePiece(id: string, categoria: string, repeated: number): Pie
   return { key: crypto.randomUUID(), id, x: x - shift, y: y + shift / 2, w };
 }
 
-export function listOutfits(): Outfit[] {
+function localOutfits(): Outfit[] {
   try {
     const saved = localStorage.getItem(OUTFITS);
     if (saved) return JSON.parse(saved);
@@ -210,9 +417,78 @@ export function listOutfits(): Outfit[] {
   }
 }
 
-export function writeOutfits(rows: Outfit[]) {
+function writeOutfits(rows: Outfit[]) {
   localStorage.setItem(OUTFITS, JSON.stringify(rows));
   localStorage.removeItem(LEGACY_OUTFIT);
+}
+
+export async function listOutfits(): Promise<Outfit[]> {
+  if (!owner) return localOutfits();
+  const uid = owner;
+  const { data, error } = navigator.onLine
+    ? await supabase!
+        .from('outfits')
+        .select('id,nombre,piezas:layout_json,created_at')
+        .order('created_at', { ascending: false })
+    : { data: null, error: new Error('Sin conexión') };
+  const rows = error ? await readCache<Outfit[]>(`outfits:${uid}`) : (data as Outfit[]);
+  if (!rows) throw error;
+  if (!error) await writeCache(`outfits:${uid}`, rows);
+  return rows;
+}
+
+export async function saveOutfit(o: Outfit) {
+  if (!owner) {
+    const rows = localOutfits();
+    return writeOutfits(
+      rows.some((x) => x.id === o.id) ? rows.map((x) => (x.id === o.id ? o : x)) : [o, ...rows]
+    );
+  }
+  const { error } = await supabase!.from('outfits').upsert({
+    id: o.id,
+    user_id: owner,
+    nombre: o.nombre,
+    layout_json: o.piezas,
+    created_at: o.created_at,
+  });
+  if (error) throw error;
+}
+
+export async function removeOutfit(id: string) {
+  if (!owner) return writeOutfits(localOutfits().filter((o) => o.id !== id));
+  const { error } = await supabase!.from('outfits').delete().eq('id', id);
+  if (error) throw error;
+}
+
+/** Descarga una copia legible de todo, con las fotos incluidas. */
+export async function exportCloset(items: Garment[]) {
+  const prendas = [];
+  for (const g of items) {
+    const photo = /^https?:/.test(g.imagen_url)
+      ? await toDataUrl(g.imagen_url).catch(() => g.imagen_url)
+      : g.imagen_url;
+    prendas.push({ ...g, imagen_url: photo });
+  }
+  const file = new Blob([JSON.stringify({ prendas, outfits: await listOutfits() }, null, 2)], {
+    type: 'application/json',
+  });
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(file);
+  link.download = `dripdex-${new Date().toISOString().slice(0, 10)}.json`;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 10000);
+}
+
+/** Recorte cuadrado al centro, para la foto de perfil. */
+export async function squareImage(file: Blob): Promise<string> {
+  const bitmap = await createImageBitmap(file);
+  const side = Math.min(bitmap.width, bitmap.height);
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = 400;
+  canvas
+    .getContext('2d')!
+    .drawImage(bitmap, (bitmap.width - side) / 2, (bitmap.height - side) / 2, side, side, 0, 0, 400, 400);
+  return canvas.toDataURL('image/webp', 0.85);
 }
 
 /* ---------- API ---------- */
@@ -237,7 +513,10 @@ async function api<T>(path: string, init: RequestInit): Promise<T> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), API_TIMEOUT);
   try {
-    const res = await fetch(API + path, { ...init, signal: controller.signal });
+    const token = (await supabase?.auth.getSession())?.data.session?.access_token;
+    const headers = new Headers(init.headers);
+    if (token) headers.set('Authorization', `Bearer ${token}`);
+    const res = await fetch(API + path, { ...init, headers, signal: controller.signal });
     if (!res.ok) {
       const body = await res.json().catch(() => null);
       throw new Error(

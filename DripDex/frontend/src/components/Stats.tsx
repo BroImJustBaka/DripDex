@@ -4,12 +4,13 @@ import { Photo, Thumb } from './ui';
 
 type Props = {
   items: Garment[];
+  prices: boolean;
   onOpen: (g: Garment) => void;
   onFilter: (estado: string) => void;
   onAdd: () => void;
 };
 
-export default function Stats({ items, onOpen, onFilter, onAdd }: Props) {
+export default function Stats({ items, prices, onOpen, onFilter, onAdd }: Props) {
   if (!items.length) {
     return (
       <section>
@@ -40,7 +41,7 @@ export default function Stats({ items, onOpen, onFilter, onAdd }: Props) {
     <section>
       <h1>Estadísticas</h1>
       <p className="statement">
-        Tienes {pieces(items.length)} con un valor de {money(value)}.
+        Tienes {pieces(items.length)}{prices && ` con un valor de ${money(value)}`}.
       </p>
 
       <div className="ledger">
@@ -59,7 +60,9 @@ export default function Stats({ items, onOpen, onFilter, onAdd }: Props) {
 
         <div className="ledger-side">
           <h2>Mejor costo por uso</h2>
-          {best.length ? (
+          {!prices ? (
+            <p className="note">Los precios están ocultos. Puedes mostrarlos desde Tu cuenta.</p>
+          ) : best.length ? (
             <ol className="ranking">
               {best.map((g) => (
                 <li key={g.id}>

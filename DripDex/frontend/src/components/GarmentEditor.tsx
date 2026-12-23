@@ -98,7 +98,15 @@ export default function GarmentEditor({ initial, items, onSave, onDelete, onClos
         );
         setHint('Datos completados desde la foto. Revísalos antes de guardar.');
       })
-      .catch(() => current() && setHint('No se pudo leer la foto. Completa los datos a mano.'))
+      .catch(
+        (e) =>
+          current() &&
+          setHint(
+            /sesión/.test(e?.message)
+              ? 'Inicia sesión para que los datos se completen desde la foto.'
+              : 'No se pudo leer la foto. Completa los datos a mano.'
+          )
+      )
       .finally(() => current() && setReading(false));
   }
 

@@ -1,15 +1,20 @@
 'use client';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { BarChart3, Check, Layers, Plus, Search, Shirt, ShoppingBag } from 'lucide-react';
+import { BarChart3, Check, Layers, Plus, Search, Shirt, ShoppingBag, UserRound } from 'lucide-react';
+import Account from '@/components/Account';
+import Auth, { AuthMode } from '@/components/Auth';
 import BuyCheck from '@/components/BuyCheck';
 import GarmentEditor from '@/components/GarmentEditor';
 import Outfits from '@/components/Outfits';
 import Stats from '@/components/Stats';
-import { Notify, Photo, SkeletonGrid, StateBadge } from '@/components/ui';
+import { Avatar, Notify, Photo, SkeletonGrid, StateBadge } from '@/components/ui';
+import { View, displayName, linkNotice, useAccount, useView } from '@/lib/account';
 import {
   CATEGORIES,
   Garment,
   STATES,
+  countLocal,
+  importLocal,
   listGarments,
   newGarment,
   pieces,
@@ -27,9 +32,24 @@ const TABS = [
   ['buy', '¿Me lo compro?', 'Comprar', ShoppingBag],
 ] as const;
 
-type Tab = (typeof TABS)[number][0];
+type Tab = (typeof TABS)[number][0] | 'account';
+
+const SORTS: Record<View['orden'], (a: Garment, b: Garment) => number> = {
+  recientes: () => 0,
+  nombre: (a, b) => a.nombre.localeCompare(b.nombre, 'es'),
+  mas_usadas: (a, b) => b.veces_usada - a.veces_usada,
+  menos_usadas: (a, b) => a.veces_usada - b.veces_usada,
+  precio: (a, b) => b.precio - a.precio,
+};
 
 export default function Home() {
+  const { ready, user, code, recovery, setRecovery } = useAccount();
+  const [view, setView] = useView(user);
+  const [auth, setAuth] = useState<AuthMode | null>(null);
+  const [pending, setPending] = useState(0);
+  const [importing, setImporting] = useState('');
+  const [offline, setOffline] = useState(false);
+  const uid = user?.id;
   const [items, setItems] = useState<Garment[] | null>(null);
   const [failed, setFailed] = useState(false);
   const [tab, setTab] = useState<Tab>('closet');
@@ -39,6 +59,7 @@ export default function Home() {
   const [editing, setEditing] = useState<Garment | null>(null);
   const [notice, setNotice] = useState<{ text: string; undo?: () => void } | null>(null);
   const timer = useRef<ReturnType<typeof setTimeout>>();
+  const loads = useRef(0);
 
   const notify = useCallback<Notify>((text, undo) => {
     clearTimeout(timer.current);
@@ -47,19 +68,62 @@ export default function Home() {
   }, []);
 
   const load = useCallback(async () => {
+    const run = ++loads.current;
     try {
-      setItems(await listGarments());
+      const { rows, offline } = await listGarments();
+      if (run !== loads.current) return;
+      setItems(rows);
+      setOffline(offline);
       setFailed(false);
     } catch (e) {
+      if (run !== loads.current) return;
       console.error('No se pudo abrir el clóset:', e);
       setFailed(true);
     }
   }, []);
 
+  useEffect(() => () => clearTimeout(timer.current), []);
+
+  // Al entrar, salir o cambiar de cuenta se empieza con el clóset que corresponde.
   useEffect(() => {
+    if (!ready) return;
+    setItems(null);
+    setEditing(null);
+    setPending(0);
     load();
-    return () => clearTimeout(timer.current);
-  }, [load]);
+    if (uid) countLocal().then(setPending, () => {});
+  }, [ready, uid, load]);
+
+  // Volver a la app trae lo que cambió en otro dispositivo.
+  useEffect(() => {
+    if (!uid) return;
+    const refresh = () => document.visibilityState === 'visible' && load();
+    document.addEventListener('visibilitychange', refresh);
+    window.addEventListener('online', refresh);
+    return () => {
+      document.removeEventListener('visibilitychange', refresh);
+      window.removeEventListener('online', refresh);
+    };
+  }, [uid, load]);
+
+  useEffect(() => {
+    const text = linkNotice();
+    if (text) notify(text);
+  }, [notify]);
+
+  async function moveToAccount() {
+    try {
+      const total = await importLocal((done, all) => setImporting(`${done} de ${all}`));
+      setPending(0);
+      notify(`${pieces(total)} en tu cuenta. Ya puedes verlas en tus otros dispositivos.`);
+    } catch (e) {
+      console.error('Importación interrumpida:', e);
+      setPending(await countLocal().catch(() => 0));
+      notify('Se interrumpió. Lo que falta sigue en este navegador; intenta de nuevo.');
+    }
+    setImporting('');
+    await load();
+  }
 
   /** Ejecuta un cambio, recarga y avisa si no se pudo guardar. */
   async function apply(change: () => Promise<unknown>) {
@@ -69,7 +133,11 @@ export default function Home() {
       return true;
     } catch (e) {
       console.error('No se pudo guardar:', e);
-      notify('No se pudo guardar. Revisa el espacio disponible e inténtalo de nuevo.');
+      notify(
+        user
+          ? 'No se pudo guardar. Revisa tu conexión e inténtalo de nuevo.'
+          : 'No se pudo guardar. Revisa el espacio disponible e inténtalo de nuevo.'
+      );
       return false;
     }
   }
@@ -99,8 +167,13 @@ export default function Home() {
 
   async function remove(garment: Garment) {
     setEditing(null);
-    if (await apply(() => removeGarment(garment.id))) {
-      notify(`Se eliminó "${garment.nombre}"`, () => apply(() => saveGarment(garment)));
+    let copy = garment;
+    if (
+      await apply(async () => {
+        copy = await removeGarment(garment);
+      })
+    ) {
+      notify(`Se eliminó "${garment.nombre}"`, () => apply(() => saveGarment(copy)));
     }
   }
 
@@ -114,7 +187,7 @@ export default function Home() {
 
   const shown = useMemo(() => {
     const terms = plain(search).split(/\s+/).filter(Boolean);
-    return all.filter((g) => {
+    const found = all.filter((g) => {
       const text = plain(
         [g.nombre, g.notas, g.color_nombre, CATEGORIES[g.categoria], ...g.tags].join(' ')
       );
@@ -124,7 +197,8 @@ export default function Home() {
         (!state || g.estado === state)
       );
     });
-  }, [all, search, category, state]);
+    return found.sort(SORTS[view.orden]);
+  }, [all, search, category, state, view.orden]);
 
   const categories = Object.keys(CATEGORIES).filter(
     (c) => c === category || all.some((g) => g.categoria === c)
@@ -157,16 +231,31 @@ export default function Home() {
             </button>
           ))}
         </nav>
-        <button className="button solid" onClick={() => add()}>
-          <Plus aria-hidden size={17} strokeWidth={1.5} /> Añadir prenda
-        </button>
+        <div className="masthead-end">
+          <button className="button solid" onClick={() => add()}>
+            <Plus aria-hidden size={17} strokeWidth={1.5} /> Añadir prenda
+          </button>
+          <button
+            className="account-button"
+            aria-current={tab === 'account' ? 'page' : undefined}
+            aria-label={user ? `Tu cuenta, ${displayName(user)}` : 'Tu cuenta'}
+            title="Tu cuenta"
+            onClick={() => go('account')}
+          >
+            {user ? <Avatar user={user} /> : <UserRound size={20} strokeWidth={1.5} />}
+          </button>
+        </div>
       </header>
 
       <main className="shell">
         {failed ? (
           <div className="empty" role="alert">
             <p className="empty-title">No pudimos abrir tu clóset</p>
-            <p>El navegador bloqueó el almacenamiento. En modo privado suele pasar.</p>
+            <p>
+              {user
+                ? 'No hay conexión con tu cuenta y este dispositivo aún no tiene una copia.'
+                : 'El navegador bloqueó el almacenamiento. En modo privado suele pasar.'}
+            </p>
             <button className="button solid" onClick={load}>
               Reintentar
             </button>
@@ -178,6 +267,23 @@ export default function Home() {
           </section>
         ) : (
           <>
+            {offline && (
+              <p className="notice" role="status">
+                Sin conexión. Ves la última copia de este dispositivo; los cambios necesitan internet.
+              </p>
+            )}
+            {pending > 0 && (
+              <div className="notice">
+                <p>
+                  {pending === 1
+                    ? 'Hay 1 prenda guardada solo en este navegador.'
+                    : `Hay ${pending} prendas guardadas solo en este navegador.`}
+                </p>
+                <button className="button" disabled={!!importing} onClick={moveToAccount}>
+                  {importing ? `Pasando ${importing}` : 'Pasar a mi cuenta'}
+                </button>
+              </div>
+            )}
             {tab === 'closet' && (
               <section>
                 <div className="heading">
@@ -242,7 +348,13 @@ export default function Home() {
                     </div>
 
                     {shown.length ? (
-                      <div className={`grid closet${!filtering && shown.length > 4 ? ' lead' : ''}`}>
+                      <div
+                        className={`grid closet ${view.tamano}${
+                          view.portada && !filtering && view.orden === 'recientes' && shown.length > 4
+                            ? ' lead'
+                            : ''
+                        }`}
+                      >
                         {shown.map((g) => {
                           const today = usedToday(g);
                           return (
@@ -291,11 +403,12 @@ export default function Home() {
             )}
 
             {tab === 'outfits' && (
-              <Outfits items={all} onWear={wear} onAdd={() => add()} notify={notify} />
+              <Outfits key={uid} items={all} onWear={wear} onAdd={() => add()} notify={notify} />
             )}
             {tab === 'stats' && (
               <Stats
                 items={all}
+                prices={view.precios}
                 onOpen={setEditing}
                 onAdd={() => add()}
                 onFilter={(estado) => {
@@ -306,6 +419,16 @@ export default function Home() {
               />
             )}
             {tab === 'buy' && <BuyCheck items={all} onOpen={setEditing} />}
+            {tab === 'account' && (
+              <Account
+                user={user}
+                items={all}
+                view={view}
+                onView={setView}
+                onAuth={setAuth}
+                notify={notify}
+              />
+            )}
           </>
         )}
       </main>
@@ -336,6 +459,19 @@ export default function Home() {
           </div>
         )}
       </div>
+
+      {(code || recovery || auth) && (
+        <Auth
+          mode={code ? 'codigo' : recovery ? 'nueva' : auth!}
+          setMode={setAuth}
+          notify={notify}
+          onCode={() => setAuth(null)}
+          onClose={() => {
+            setAuth(null);
+            setRecovery(false);
+          }}
+        />
+      )}
 
       {editing && (
         <GarmentEditor

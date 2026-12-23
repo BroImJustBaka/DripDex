@@ -1,7 +1,9 @@
 'use client';
 import { useEffect, useState } from 'react';
 import { Shirt } from 'lucide-react';
-import { CUTOUT, Garment, STATES, StoreResult, proxied } from '@/lib/data';
+import type { User } from '@supabase/supabase-js';
+import { displayName } from '@/lib/account';
+import { CUTOUT, Garment, STATES, StoreResult, proxied, resolvePhotos } from '@/lib/data';
 
 export type Notify = (text: string, undo?: () => void) => void;
 
@@ -14,6 +16,25 @@ export function Photo({ garment, alt }: { garment: Garment; alt?: string }) {
       ) : (
         <Shirt aria-hidden size={30} strokeWidth={1.25} />
       )}
+    </span>
+  );
+}
+
+/** Foto de perfil, o la inicial mientras no haya una. */
+export function Avatar({ user }: { user: User }) {
+  const path = user.user_metadata.avatar as string | undefined;
+  const [src, setSrc] = useState('');
+  useEffect(() => {
+    let current = true;
+    setSrc('');
+    if (path) resolvePhotos([path]).then((m) => current && setSrc(m.get(path) || ''));
+    return () => {
+      current = false;
+    };
+  }, [path]);
+  return (
+    <span className="avatar" aria-hidden>
+      {src ? <img src={src} alt="" /> : displayName(user)[0].toUpperCase()}
     </span>
   );
 }

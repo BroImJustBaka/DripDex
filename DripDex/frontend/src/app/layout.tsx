@@ -31,10 +31,19 @@ export const viewport: Viewport = { themeColor: '#F7F6F2', viewportFit: 'cover' 
 const registerWorker =
   "if('serviceWorker' in navigator&&location.hostname!=='localhost')window.addEventListener('load',()=>navigator.serviceWorker.register('/sw.js').catch(()=>{}))";
 
+// Antes de pintar, para que el modo oscuro no parpadee en claro al abrir.
+const applyTheme =
+  "try{var t=(JSON.parse(localStorage.getItem('dripdex-vista')||'null')||{}).tema}catch(e){}document.documentElement.dataset.theme=t==='oscuro'||(t!=='claro'&&matchMedia('(prefers-color-scheme: dark)').matches)?'dark':'light'";
+
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
-    <html lang="es-MX" className={`${serif.variable} ${sans.variable}`}>
+    <html
+      lang="es-MX"
+      className={`${serif.variable} ${sans.variable}`}
+      suppressHydrationWarning
+    >
       <body>
+        <script dangerouslySetInnerHTML={{ __html: applyTheme }} />
         {children}
         <script dangerouslySetInnerHTML={{ __html: registerWorker }} />
       </body>

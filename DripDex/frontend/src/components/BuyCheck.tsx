@@ -73,8 +73,12 @@ export default function BuyCheck({ items, onOpen }: Props) {
         categoria: CATEGORIES[d.tipo] ? d.tipo : '',
         color_hex: /^#[a-f\d]{6}$/i.test(d.color_hex) ? d.color_hex : '',
       });
-    } catch {
-      setPhotoError('No se pudo leer la foto. Describe la prenda con palabras.');
+    } catch (e) {
+      setPhotoError(
+        e instanceof Error && /sesión/.test(e.message)
+          ? 'Inicia sesión para buscar con una foto.'
+          : 'No se pudo leer la foto. Describe la prenda con palabras.'
+      );
     } finally {
       setReading(false);
     }

@@ -6,7 +6,7 @@ El archivo de tu guardarropa: prendas con foto, uso diario, costo por uso, outfi
 | --- | --- | --- |
 | `frontend/` | Next.js 14 (App Router), TypeScript | Vercel, https://drip-dex-eight.vercel.app |
 | `backend/` | FastAPI (`app.py`) | Render, https://dripdex.onrender.com |
-| `supabase/` | Esquema SQL y políticas RLS (opcional) | Supabase |
+| `supabase/` | Esquema SQL, políticas RLS y cuentas | Supabase |
 
 ## Correr en local
 
@@ -31,9 +31,20 @@ En `.env.local` usa `NEXT_PUBLIC_API_URL=http://localhost:8000` para apuntar al 
 
 ## Dónde se guardan los datos
 
-- **Prendas y fotos:** IndexedDB del navegador (base `dripdex`). Lo guardado con el nombre anterior de la app se migra solo.
-- **Outfits:** `localStorage`, clave `dripdex-outfits`.
-- **Supabase:** solo se usa si hay una sesión iniciada. La app todavía no tiene pantalla de inicio de sesión, así que hoy todo es local a cada navegador, aunque las variables estén configuradas.
+- **Sin cuenta:** todo queda en ese navegador (IndexedDB `dripdex` y `localStorage`). Lo guardado con el nombre anterior de la app se migra solo.
+- **Con cuenta:** prendas y outfits en Supabase, fotos en el bucket privado `prendas-images`, y una copia en el dispositivo para abrir sin conexión, que se borra al cerrar sesión. Nombre, foto de perfil y preferencias de visualización viajan en la cuenta.
+- Al entrar, si el navegador tenía prendas sueltas, la app ofrece pasarlas a la cuenta.
+
+## Cuentas
+
+Supabase Auth guarda las contraseñas con hash bcrypt y firma los JWT. La app nunca ve ni guarda contraseñas.
+
+1. En SQL Editor ejecuta `supabase/schema.sql` (solo en un proyecto nuevo) y después `supabase/cuentas.sql`.
+2. En Authentication > URL Configuration pon como Site URL la dirección de Vercel. Sin esto, los enlaces del correo llevan a `localhost`.
+3. En Authentication > Sign In / Providers > Email sube la contraseña mínima a 10.
+4. El correo integrado de Supabase solo escribe a los miembros del proyecto. Para que se registre alguien más, configura un SMTP propio en Authentication > Emails.
+
+Qué protege los datos: RLS en todas las tablas y en las fotos, verificación en dos pasos exigida también por la base de datos, y contraseña obligatoria para cambiar el correo, la contraseña o eliminar la cuenta.
 
 ## API
 
@@ -54,6 +65,7 @@ En `.env.local` usa `NEXT_PUBLIC_API_URL=http://localhost:8000` para apuntar al 
 | `VISION_PROVIDER` | `gemini` | Con `none`, `/describe` responde campos vacíos |
 | `GEMINI_API_KEY` | tu clave | |
 | `SERPER_API_KEY` | tu clave de serper.dev | Búsqueda en tiendas. Sin ella se usan buscadores gratuitos |
+| `SUPABASE_URL` | `https://<proyecto>.supabase.co` | Opcional. `/search`, `/describe` y `/standardize` exigen el JWT de una cuenta, con 120 llamadas por hora. Sin ella quedan abiertos |
 | `GEMINI_MODEL` | `gemini-flash-latest` | Opcional. `gemini-2.0-flash` fue retirado por Google el 1 de junio de 2026. Si el modelo está saturado se intenta `gemini-3.1-flash-lite` |
 
 ### Errores
