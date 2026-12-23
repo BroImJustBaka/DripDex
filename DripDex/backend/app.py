@@ -1,124 +1,272 @@
-import os, io, json, base64
-from urllib.parse import urlparse
+import base64
+import io
+import json
+import os
+from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import urljoin, urlparse
+
 import httpx
-from PIL import Image, ImageEnhance, ImageOps
-from fastapi import FastAPI, UploadFile, File, HTTPException
+from ddgs import DDGS
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
-from pydantic import BaseModel
-from duckduckgo_search import DDGS
+from PIL import Image, ImageEnhance, ImageOps
+from pydantic import BaseModel, Field
 
-app = FastAPI(title='MiClóset API')
+app = FastAPI(title='DripDex API', version='1.0.0')
 
+# ALLOWED_ORIGINS=* es intencional mientras se depura con previews de Vercel.
+# Para restringir en producción: ALLOWED_ORIGIN_REGEX=https://.*\.vercel\.app
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=os.getenv('ALLOWED_ORIGINS', 'http://localhost:3000').split(','),
+    allow_origins=[
+        o.strip()
+        for o in os.getenv('ALLOWED_ORIGINS', 'http://localhost:3000').split(',')
+        if o.strip()
+    ],
+    allow_origin_regex=os.getenv('ALLOWED_ORIGIN_REGEX') or None,
     allow_methods=['*'],
     allow_headers=['*'],
 )
 
+STORES = {
+    'Zara': 'zara.com',
+    'H&M': 'hm.com',
+    'Pull&Bear': 'pullandbear.com',
+    'Bershka': 'bershka.com',
+    'Nike': 'nike.com',
+}
+# Dominios desde los que /image-proxy acepta descargar. Sin esta lista el
+# servicio sería un proxy abierto a cualquier URL, incluida la red interna.
+IMAGE_HOSTS = (*STORES.values(), 'zara.net', 'pullandbear.net', 'bershka.net')
+
+CATEGORIES = [
+    'playera', 'camisa', 'sudadera', 'chamarra', 'pantalon',
+    'short', 'tenis', 'zapato', 'accesorio', 'otro',
+]
+MAX_IMAGE_BYTES = 10 * 1024 * 1024
+RESULTS_PER_STORE = 4
+BROWSER_UA = (
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+    '(KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36'
+)
+
+
+def log_error(route: str, e: Exception) -> str:
+    """Imprime siempre la excepción real en los logs de Render."""
+    detail = f'{type(e).__name__}: {e}'
+    print(f'ERROR EN {route}: {detail}', flush=True)
+    return detail
+
+
+def host_in(url: str, domains) -> bool:
+    host = (urlparse(url).hostname or '').lower()
+    return any(host == d or host.endswith('.' + d) for d in domains)
+
+
+def read_upload(image: UploadFile) -> bytes:
+    raw = image.file.read(MAX_IMAGE_BYTES + 1)
+    if len(raw) > MAX_IMAGE_BYTES:
+        raise HTTPException(413, 'La imagen supera 10 MB')
+    return raw
+
+
 class SearchRequest(BaseModel):
-    description: str
+    description: str = Field(min_length=1, max_length=200)
+
 
 @app.get('/health')
 def health():
     return {'status': 'ok'}
 
+
+def search_store(description: str, store: str, domain: str) -> list[dict]:
+    # La búsqueda de imágenes trae título, enlace y foto; la de texto no trae foto.
+    rows = DDGS(timeout=10).images(
+        f'{description} {store}', region='mx-es', max_results=60
+    )
+    found, seen = [], set()
+    for x in rows:
+        url = x.get('url') or ''
+        if url in seen or not host_in(url, [domain]):
+            continue
+        seen.add(url)
+        found.append({
+            'title': x.get('title') or store,
+            'url': url,
+            'image': x.get('image') or '',
+            'store': store,
+        })
+    # Primero las páginas de la tienda en México.
+    found.sort(key=lambda r: '/mx/' not in r['url'] and '/es_mx/' not in r['url'])
+    return found[:RESULTS_PER_STORE]
+
+
+def search_text(description: str) -> list[dict]:
+    sites = ' OR '.join(f'site:{d}' for d in STORES.values())
+    rows = DDGS(timeout=10).text(
+        f'{description} ({sites})', region='mx-es', max_results=12
+    )
+    return [
+        {'title': x.get('title') or name, 'url': x['href'], 'image': '', 'store': name}
+        for x in rows
+        for name, domain in STORES.items()
+        if host_in(x.get('href') or '', [domain])
+    ]
+
+
 @app.post('/search')
 def search(body: SearchRequest):
-    try:
-        query = (
-            f"{body.description} clothes shop product "
-            "site:zara.com OR site:hm.com OR site:pullandbear.com "
-            "OR site:bershka.com OR site:nike.com"
-        )
-        with DDGS() as ddgs:
-            rows = list(ddgs.text(query, max_results=12))
-        return [
-            {
-                'title': x.get('title', ''),
-                'url': x.get('href', ''),
-                'image': x.get('image') or '',
-                'store': urlparse(x.get('href', '')).netloc,
-            }
-            for x in rows
-        ]
-    except Exception as e:
-        print(f"ERROR EN /search: {type(e).__name__}: {e}")
+    description = body.description.strip()
+    if not description:
+        raise HTTPException(422, 'Describe la prenda que buscas')
+
+    errors: list[Exception] = []
+
+    def attempt(fn, *args) -> list[dict]:
+        try:
+            return fn(*args)
+        except Exception as e:
+            # ddgs lanza excepción cuando simplemente no hay resultados.
+            if 'No results found' not in str(e):
+                log_error('/search', e)
+                errors.append(e)
+            return []
+
+    with ThreadPoolExecutor(len(STORES)) as pool:
+        groups = list(pool.map(
+            lambda s: attempt(search_store, description, *s), STORES.items()
+        ))
+    # Intercala tiendas para que ninguna acapare los primeros lugares.
+    results = [
+        g[i] for i in range(RESULTS_PER_STORE) for g in groups if i < len(g)
+    ]
+    results = results or attempt(search_text, description)
+    if not results and errors:
+        e = errors[-1]
         raise HTTPException(502, f'Error en búsqueda: {type(e).__name__}: {e}') from e
+    return results
+
 
 @app.post('/standardize')
-async def standardize(image: UploadFile = File(...)):
+def standardize(image: UploadFile = File(...), transparent: bool = Form(False)):
+    """800x800 WEBP sobre #F5F5F5, o con fondo transparente si ya viene recortada."""
+    raw = read_upload(image)
     try:
-        im = Image.open(io.BytesIO(await image.read())).convert('RGB')
-        im.thumbnail((680, 680))
-        canvas = Image.new('RGB', (800, 800), '#F5F5F5')
-        canvas.paste(im, ((800 - im.width) // 2, (800 - im.height) // 2))
-        canvas = ImageEnhance.Contrast(
-            ImageEnhance.Brightness(canvas).enhance(1.03)
-        ).enhance(1.03)
+        im = ImageOps.exif_transpose(Image.open(io.BytesIO(raw))).convert('RGBA')
+        alpha = im.getchannel('A')
+        # Ignora el halo casi invisible que deja el recorte al calcular el encuadre.
+        box = alpha.point(lambda a: 255 if a > 16 else 0).getbbox()
+        if not box:
+            raise ValueError('la imagen está vacía')
+        im, alpha = im.crop(box), alpha.crop(box)
+        rgb = ImageEnhance.Brightness(im.convert('RGB')).enhance(1.03)
+        rgb = ImageEnhance.Contrast(rgb).enhance(1.03)
+        rgb.putalpha(alpha)
+        im = ImageOps.contain(rgb, (680, 680))
+        canvas = Image.new('RGBA', (800, 800), (245, 245, 245, 0 if transparent else 255))
+        canvas.alpha_composite(im, ((800 - im.width) // 2, (800 - im.height) // 2))
         out = io.BytesIO()
-        canvas.save(out, 'WEBP', quality=78, method=6)
-        return {
-            'image_base64': base64.b64encode(out.getvalue()).decode(),
-            'mime_type': 'image/webp',
-        }
-    except Exception as e:
-        raise HTTPException(400, 'Imagen no válida') from e
-
-@app.post('/describe')
-async def describe(image: UploadFile = File(...)):
-    provider = os.getenv('VISION_PROVIDER', 'none')
-    raw = await image.read()
-    if provider == 'gemini' and os.getenv('GEMINI_API_KEY'):
-        mime = image.content_type or 'image/jpeg'
-        data = base64.b64encode(raw).decode()
-        prompt = (
-            'Describe la prenda. Responde solo JSON con '
-            'tipo,color_principal,color_hex,estampado_o_detalle,estilo,temporada,query_busqueda.'
+        (canvas if transparent else canvas.convert('RGB')).save(
+            out, 'WEBP', quality=80, method=4
         )
-        async with httpx.AsyncClient(timeout=45) as client:
-            r = await client.post(
-                'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key='
-                + os.environ['GEMINI_API_KEY'],
-                json={
-                    'contents': [
-                        {
-                            'parts': [
-                                {'text': prompt},
-                                {'inline_data': {'mime_type': mime, 'data': data}},
-                            ]
-                        }
-                    ]
-                },
-            )
-            r.raise_for_status()
-            txt = r.json()['candidates'][0]['content']['parts'][0]['text']
-            return json.loads(
-                txt.removeprefix('```json').removesuffix('```').strip()
-            )
+    except Exception as e:
+        raise HTTPException(400, f'Imagen no válida: {log_error("/standardize", e)}') from e
     return {
-        'tipo': '',
-        'color_principal': '',
-        'color_hex': '#888888',
-        'estampado_o_detalle': '',
-        'estilo': '',
-        'temporada': 'todo_el_ano',
-        'query_busqueda': '',
+        'image_base64': base64.b64encode(out.getvalue()).decode(),
+        'mime_type': 'image/webp',
     }
 
+
+GARMENT_FIELDS = (
+    'tipo', 'color_principal', 'color_hex', 'estampado_o_detalle',
+    'estilo', 'temporada', 'query_busqueda',
+)
+PROMPT = (
+    'Describe la prenda principal de la foto en español de México. '
+    'tipo: la categoría que mejor corresponda. '
+    'color_principal: nombre corto del color. color_hex: ese color como #RRGGBB. '
+    'estampado_o_detalle: máximo 4 palabras, por ejemplo "liso" o "rayas finas". '
+    'estilo: una palabra. temporada: primavera, verano, otono, invierno o todo_el_ano. '
+    'query_busqueda: 3 a 6 palabras para encontrar una prenda igual en una tienda, sin marca.'
+)
+
+
+@app.post('/describe')
+def describe(image: UploadFile = File(...)):
+    raw = read_upload(image)
+    key = os.getenv('GEMINI_API_KEY')
+    if os.getenv('VISION_PROVIDER', 'none') != 'gemini' or not key:
+        return {
+            **dict.fromkeys(GARMENT_FIELDS, ''),
+            'color_hex': '#888888',
+            'temporada': 'todo_el_ano',
+        }
+
+    # gemini-2.0-flash fue retirado por Google; el alias sigue al Flash vigente.
+    model = os.getenv('GEMINI_MODEL') or 'gemini-flash-latest'
+    properties = {f: {'type': 'STRING'} for f in GARMENT_FIELDS}
+    properties['tipo']['enum'] = CATEGORIES
+    try:
+        r = httpx.post(
+            f'https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent',
+            # La clave va en el header: en la URL acabaría impresa en logs y errores.
+            headers={'x-goog-api-key': key},
+            json={
+                'contents': [{'parts': [
+                    {'text': PROMPT},
+                    {'inline_data': {
+                        'mime_type': image.content_type or 'image/jpeg',
+                        'data': base64.b64encode(raw).decode(),
+                    }},
+                ]}],
+                'generationConfig': {
+                    'responseMimeType': 'application/json',
+                    'responseSchema': {
+                        'type': 'OBJECT',
+                        'properties': properties,
+                        'required': list(GARMENT_FIELDS),
+                    },
+                },
+            },
+            timeout=45,
+        )
+        if r.is_error:
+            raise RuntimeError(f'Gemini {model} respondió {r.status_code}: {r.text[:400]}')
+        parts = r.json()['candidates'][0]['content']['parts']
+        return json.loads(''.join(p.get('text', '') for p in parts if not p.get('thought')))
+    except Exception as e:
+        raise HTTPException(502, f'Error al describir: {log_error("/describe", e)}') from e
+
+
 @app.get('/image-proxy')
-async def image_proxy(url: str):
-    if urlparse(url).scheme not in ('http', 'https'):
-        raise HTTPException(400, 'URL inválida')
-    async with httpx.AsyncClient(follow_redirects=True, timeout=15) as client:
-        r = await client.get(url)
-        r.raise_for_status()
-        ct = r.headers.get('content-type', '')
-    if not ct.startswith('image/'):
-        raise HTTPException(415, 'El origen no es una imagen')
-    return Response(
-        r.content,
-        media_type=ct,
-        headers={'Cache-Control': 'public,max-age=3600'},
-    )
+def image_proxy(url: str):
+    try:
+        with httpx.Client(timeout=15, headers={
+            'User-Agent': BROWSER_UA,
+            'Accept': 'image/avif,image/webp,image/*,*/*;q=0.8',
+        }) as client:
+            # Redirecciones a mano para validar el dominio en cada salto.
+            for _ in range(4):
+                if urlparse(url).scheme != 'https' or not host_in(url, IMAGE_HOSTS):
+                    raise HTTPException(400, 'URL fuera de las tiendas permitidas')
+                with client.stream('GET', url) as r:
+                    if r.has_redirect_location:
+                        url = urljoin(url, r.headers['location'])
+                        continue
+                    r.raise_for_status()
+                    kind = r.headers.get('content-type', '')
+                    if not kind.startswith('image/') or 'svg' in kind:
+                        raise HTTPException(415, 'El origen no es una imagen')
+                    content = bytearray()
+                    for chunk in r.iter_bytes():
+                        content += chunk
+                        if len(content) > MAX_IMAGE_BYTES:
+                            raise HTTPException(413, 'La imagen supera 10 MB')
+                    return Response(bytes(content), media_type=kind, headers={
+                        'Cache-Control': 'public, max-age=86400',
+                        'X-Content-Type-Options': 'nosniff',
+                    })
+        raise HTTPException(502, 'Demasiadas redirecciones')
+    except httpx.HTTPError as e:
+        raise HTTPException(502, f'No se pudo traer la imagen: {log_error("/image-proxy", e)}') from e

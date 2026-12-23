@@ -1,1 +1,15 @@
-{"name":"MiClóset","short_name":"MiClóset","description":"Tu guardarropa digital","start_url":"/","display":"standalone","background_color":"#f7f6f2","theme_color":"#20201f","icons":[{"src":"/icon.svg","sizes":"any","type":"image/svg+xml","purpose":"any maskable"}]}
+{
+  "name": "DripDex",
+  "short_name": "DripDex",
+  "description": "El archivo de tu guardarropa",
+  "lang": "es-MX",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#F7F6F2",
+  "theme_color": "#F7F6F2",
+  "icons": [
+    { "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" },
+    { "src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable" },
+    { "src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable" }
+  ]
+}

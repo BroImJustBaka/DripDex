@@ -1,29 +1,36 @@
 /** @type {import('next').NextConfig} */
+
+// @imgly/background-removal emite los .mjs de onnxruntime como archivos estáticos
+// ya minificados. SWC no sabe leer su import.meta, así que se marcan como listos
+// para que no intente minificarlos otra vez (antes esto obligaba a swcMinify: false).
+class SkipOnnxMinify {
+  apply(compiler) {
+    compiler.hooks.compilation.tap('SkipOnnxMinify', (compilation) => {
+      compilation.hooks.processAssets.tap(
+        {
+          name: 'SkipOnnxMinify',
+          stage: compiler.webpack.Compilation.PROCESS_ASSETS_STAGE_OPTIMIZE_SIZE - 1,
+        },
+        (assets) => {
+          for (const name of Object.keys(assets)) {
+            if (/ort\..*\.mjs$/.test(name)) {
+              compilation.updateAsset(name, (source) => source, { minimized: true });
+            }
+          }
+        }
+      );
+    });
+  }
+}
+
 const nextConfig = {
-  swcMinify: false,
-  webpack: (config, { isServer }) => {
+  webpack: (config) => {
     config.resolve.alias = {
       ...config.resolve.alias,
       'onnxruntime-node$': false,
       'sharp$': false,
     };
-
-    if (!isServer && config.optimization && config.optimization.minimizer) {
-      config.optimization.minimizer.forEach((minimizer) => {
-        if (minimizer.constructor.name === 'TerserPlugin' || minimizer.options) {
-          minimizer.options = minimizer.options || {};
-          minimizer.options.exclude = [
-            ...(Array.isArray(minimizer.options.exclude)
-              ? minimizer.options.exclude
-              : minimizer.options.exclude
-              ? [minimizer.options.exclude]
-              : []),
-            /ort\..*\.mjs$/,
-          ];
-        }
-      });
-    }
-
+    config.plugins.push(new SkipOnnxMinify());
     return config;
   },
 };
