@@ -53,7 +53,7 @@ En `.env.local` usa `NEXT_PUBLIC_API_URL=http://localhost:8000` para apuntar al 
 | `ALLOWED_ORIGIN_REGEX` | `https://.*\.vercel\.app` | Opcional. Para restringir en producción, junto con `ALLOWED_ORIGINS=https://drip-dex-eight.vercel.app` |
 | `VISION_PROVIDER` | `gemini` | Con `none`, `/describe` responde campos vacíos |
 | `GEMINI_API_KEY` | tu clave | |
-| `GEMINI_MODEL` | `gemini-flash-latest` | Opcional. `gemini-2.0-flash` fue retirado por Google el 1 de junio de 2026 |
+| `GEMINI_MODEL` | `gemini-flash-latest` | Opcional. `gemini-2.0-flash` fue retirado por Google el 1 de junio de 2026. Si el modelo está saturado se intenta `gemini-3.1-flash-lite` |
 
 ### Errores
 
@@ -61,7 +61,7 @@ Los endpoints imprimen siempre la excepción real en los logs de Render (`ERROR 
 
 ## Notas
 
-- `/search` usa `ddgs` (DuckDuckGo), sin clave ni garantía de servicio. Si bloquea la IP de Render, el log lo dirá y habrá que migrar a una API de búsqueda.
+- `/search` usa `ddgs` (Bing y, de respaldo, DuckDuckGo), sin clave ni garantía de servicio. Si bloquean la IP de Render, el log lo dirá y habrá que migrar a una API de búsqueda.
 - `next.config.mjs` marca los archivos de `onnxruntime` como ya minificados. Sin eso, SWC falla con `import.meta cannot be used outside of module code`. No hace falta `swcMinify: false`, opción que Next.js elimina en la versión 15.
 - El recorte de fondo corre en el navegador y descarga el modelo la primera vez.
 - Render gratis duerme el servicio; la primera petición puede tardar cerca de un minuto.

@@ -29,7 +29,7 @@ export const metadata: Metadata = {
 export const viewport: Viewport = { themeColor: '#F7F6F2', viewportFit: 'cover' };
 
 const registerWorker =
-  "if('serviceWorker' in navigator&&location.hostname!=='localhost')window.addEventListener('load',()=>navigator.serviceWorker.register('/sw.js'))";
+  "if('serviceWorker' in navigator&&location.hostname!=='localhost')window.addEventListener('load',()=>navigator.serviceWorker.register('/sw.js').catch(()=>{}))";
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (

@@ -13,7 +13,7 @@ from fastapi.responses import Response
 from PIL import Image, ImageEnhance, ImageOps
 from pydantic import BaseModel, Field
 
-app = FastAPI(title='DripDex API', version='1.0.0')
+app = FastAPI(title='DripDex API', version='1.0.1')
 
 # ALLOWED_ORIGINS=* es intencional mientras se depura con previews de Vercel.
 # Para restringir en producción: ALLOWED_ORIGIN_REGEX=https://.*\.vercel\.app
@@ -80,11 +80,7 @@ def health():
     return {'status': 'ok'}
 
 
-def search_store(description: str, store: str, domain: str) -> list[dict]:
-    # La búsqueda de imágenes trae título, enlace y foto; la de texto no trae foto.
-    rows = DDGS(timeout=10).images(
-        f'{description} {store}', region='mx-es', max_results=60
-    )
+def pick_store_rows(rows: list[dict], store: str, domain: str) -> list[dict]:
     found, seen = [], set()
     for x in rows:
         url = x.get('url') or ''
@@ -100,6 +96,30 @@ def search_store(description: str, store: str, domain: str) -> list[dict]:
     # Primero las páginas de la tienda en México.
     found.sort(key=lambda r: '/mx/' not in r['url'] and '/es_mx/' not in r['url'])
     return found[:RESULTS_PER_STORE]
+
+
+def search_store(description: str, store: str, domain: str) -> list[dict]:
+    """Busca imágenes, que traen título, enlace y foto; la búsqueda de texto no trae foto."""
+    # Bing primero: DuckDuckGo rechaza seguido la IP de Render. Ambos a veces
+    # responden vacío sin motivo, por eso se intentan varias formas de preguntar.
+    attempts = [
+        ('bing', f'{description} {store}'),
+        ('bing', f'{description} {store} México'),
+        ('bing', f'{description} site:{domain}'),
+        ('duckduckgo', f'{description} {store}'),
+    ]
+    for engine, query in attempts:
+        try:
+            rows = DDGS(timeout=6).images(
+                query, region='mx-es', max_results=60, backend=engine
+            )
+        except Exception as e:
+            log_error(f'/search ({engine}, {store})', e)
+            continue
+        if found := pick_store_rows(rows, store, domain):
+            return found
+        print(f'/search ({engine}, {store}): {len(rows)} filas, ninguna de {domain}', flush=True)
+    return []
 
 
 def search_text(description: str) -> list[dict]:
@@ -121,31 +141,22 @@ def search(body: SearchRequest):
     if not description:
         raise HTTPException(422, 'Describe la prenda que buscas')
 
-    errors: list[Exception] = []
-
-    def attempt(fn, *args) -> list[dict]:
-        try:
-            return fn(*args)
-        except Exception as e:
-            # ddgs lanza excepción cuando simplemente no hay resultados.
-            if 'No results found' not in str(e):
-                log_error('/search', e)
-                errors.append(e)
-            return []
-
     with ThreadPoolExecutor(len(STORES)) as pool:
-        groups = list(pool.map(
-            lambda s: attempt(search_store, description, *s), STORES.items()
-        ))
+        groups = list(pool.map(lambda s: search_store(description, *s), STORES.items()))
     # Intercala tiendas para que ninguna acapare los primeros lugares.
     results = [
         g[i] for i in range(RESULTS_PER_STORE) for g in groups if i < len(g)
     ]
-    results = results or attempt(search_text, description)
-    if not results and errors:
-        e = errors[-1]
-        raise HTTPException(502, f'Error en búsqueda: {type(e).__name__}: {e}') from e
-    return results
+    if results:
+        return results
+    try:
+        return search_text(description)
+    except Exception as e:
+        detail = log_error('/search', e)
+        # ddgs lanza excepción cuando simplemente no hay resultados.
+        if 'No results found' in detail:
+            return []
+        raise HTTPException(502, f'Error en búsqueda: {detail}') from e
 
 
 @app.post('/standardize')
@@ -192,6 +203,28 @@ PROMPT = (
 )
 
 
+# gemini-2.0-flash fue retirado por Google; el alias sigue al Flash vigente.
+# Flash-Lite entra cuando el primero está saturado (503) o tarda demasiado.
+GEMINI_MODELS = list(dict.fromkeys([
+    os.getenv('GEMINI_MODEL') or 'gemini-flash-latest',
+    'gemini-3.1-flash-lite',
+]))
+
+
+def ask_gemini(model: str, key: str, payload: dict) -> dict:
+    r = httpx.post(
+        f'https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent',
+        # La clave va en el header: en la URL acabaría impresa en logs y errores.
+        headers={'x-goog-api-key': key},
+        json=payload,
+        timeout=20,
+    )
+    if r.is_error:
+        raise RuntimeError(f'Gemini {model} respondió {r.status_code}: {r.text[:400]}')
+    parts = r.json()['candidates'][0]['content']['parts']
+    return json.loads(''.join(p.get('text', '') for p in parts if not p.get('thought')))
+
+
 @app.post('/describe')
 def describe(image: UploadFile = File(...)):
     raw = read_upload(image)
@@ -203,40 +236,32 @@ def describe(image: UploadFile = File(...)):
             'temporada': 'todo_el_ano',
         }
 
-    # gemini-2.0-flash fue retirado por Google; el alias sigue al Flash vigente.
-    model = os.getenv('GEMINI_MODEL') or 'gemini-flash-latest'
     properties = {f: {'type': 'STRING'} for f in GARMENT_FIELDS}
     properties['tipo']['enum'] = CATEGORIES
-    try:
-        r = httpx.post(
-            f'https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent',
-            # La clave va en el header: en la URL acabaría impresa en logs y errores.
-            headers={'x-goog-api-key': key},
-            json={
-                'contents': [{'parts': [
-                    {'text': PROMPT},
-                    {'inline_data': {
-                        'mime_type': image.content_type or 'image/jpeg',
-                        'data': base64.b64encode(raw).decode(),
-                    }},
-                ]}],
-                'generationConfig': {
-                    'responseMimeType': 'application/json',
-                    'responseSchema': {
-                        'type': 'OBJECT',
-                        'properties': properties,
-                        'required': list(GARMENT_FIELDS),
-                    },
-                },
+    payload = {
+        'contents': [{'parts': [
+            {'text': PROMPT},
+            {'inline_data': {
+                'mime_type': image.content_type or 'image/jpeg',
+                'data': base64.b64encode(raw).decode(),
+            }},
+        ]}],
+        'generationConfig': {
+            'responseMimeType': 'application/json',
+            'responseSchema': {
+                'type': 'OBJECT',
+                'properties': properties,
+                'required': list(GARMENT_FIELDS),
             },
-            timeout=45,
-        )
-        if r.is_error:
-            raise RuntimeError(f'Gemini {model} respondió {r.status_code}: {r.text[:400]}')
-        parts = r.json()['candidates'][0]['content']['parts']
-        return json.loads(''.join(p.get('text', '') for p in parts if not p.get('thought')))
-    except Exception as e:
-        raise HTTPException(502, f'Error al describir: {log_error("/describe", e)}') from e
+        },
+    }
+    detail = ''
+    for model in GEMINI_MODELS:
+        try:
+            return ask_gemini(model, key, payload)
+        except Exception as e:
+            detail = log_error(f'/describe ({model})', e)
+    raise HTTPException(502, f'Error al describir: {detail}')
 
 
 @app.get('/image-proxy')
