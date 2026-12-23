@@ -3,6 +3,7 @@ import io
 import json
 import os
 from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 from urllib.parse import urljoin, urlparse
 
 import httpx
@@ -13,7 +14,7 @@ from fastapi.responses import Response
 from PIL import Image, ImageEnhance, ImageOps
 from pydantic import BaseModel, Field
 
-app = FastAPI(title='DripDex API', version='1.0.1')
+app = FastAPI(title='DripDex API', version='1.1.0')
 
 # ALLOWED_ORIGINS=* es intencional mientras se depura con previews de Vercel.
 # Para restringir en producción: ALLOWED_ORIGIN_REGEX=https://.*\.vercel\.app
@@ -122,6 +123,31 @@ def search_store(description: str, store: str, domain: str) -> list[dict]:
     return []
 
 
+def interleave(groups: list[list[dict]]) -> list[dict]:
+    """Alterna tiendas para que ninguna acapare los primeros lugares."""
+    return [g[i] for i in range(RESULTS_PER_STORE) for g in groups if i < len(g)]
+
+
+# La caché evita gastar cuota al repetir una búsqueda. Los errores no se guardan.
+@lru_cache(maxsize=256)
+def search_serper(description: str) -> list[dict]:
+    """Google Imágenes vía serper.dev: una sola consulta para todas las tiendas."""
+    sites = ' OR '.join(f'site:{d}' for d in STORES.values())
+    r = httpx.post(
+        'https://google.serper.dev/images',
+        headers={'X-API-KEY': os.environ['SERPER_API_KEY']},
+        json={'q': f'{description} ({sites})', 'gl': 'mx', 'hl': 'es', 'num': 40},
+        timeout=12,
+    )
+    if r.is_error:
+        raise RuntimeError(f'Serper respondió {r.status_code}: {r.text[:300]}')
+    rows = [
+        {'title': x.get('title'), 'url': x.get('link'), 'image': x.get('imageUrl')}
+        for x in r.json().get('images', [])
+    ]
+    return interleave([pick_store_rows(rows, *s) for s in STORES.items()])
+
+
 def search_text(description: str) -> list[dict]:
     sites = ' OR '.join(f'site:{d}' for d in STORES.values())
     rows = DDGS(timeout=10).text(
@@ -141,13 +167,18 @@ def search(body: SearchRequest):
     if not description:
         raise HTTPException(422, 'Describe la prenda que buscas')
 
+    if os.getenv('SERPER_API_KEY'):
+        try:
+            if results := search_serper(description):
+                return results
+            print('/search (serper): sin resultados de las tiendas', flush=True)
+        except Exception as e:
+            log_error('/search (serper)', e)
+
+    # Sin clave, o si Serper falla: buscadores gratuitos, inestables desde Render.
     with ThreadPoolExecutor(len(STORES)) as pool:
         groups = list(pool.map(lambda s: search_store(description, *s), STORES.items()))
-    # Intercala tiendas para que ninguna acapare los primeros lugares.
-    results = [
-        g[i] for i in range(RESULTS_PER_STORE) for g in groups if i < len(g)
-    ]
-    if results:
+    if results := interleave(groups):
         return results
     try:
         return search_text(description)
