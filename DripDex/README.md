@@ -62,7 +62,7 @@ Los endpoints imprimen siempre la excepción real en los logs de Render (`ERROR 
 
 ## Notas
 
-- `/search` usa Google Imágenes vía Serper si existe `SERPER_API_KEY`. Sin clave, o si Serper falla, recurre a `ddgs` (Bing y DuckDuckGo), que desde la IP de Render suele devolver pocos resultados y sin foto.
+- `/search` usa Google Imágenes vía Serper si existe `SERPER_API_KEY`, con una consulta por tienda (cinco por búsqueda nueva) porque su plan gratuito no permite `site:`. La cabecera `X-Search-Source` de la respuesta dice qué buscador contestó y por qué. Sin clave, o si Serper falla, recurre a `ddgs` (Bing y DuckDuckGo), que desde la IP de Render suele devolver pocos resultados y sin foto.
 - `next.config.mjs` marca los archivos de `onnxruntime` como ya minificados. Sin eso, SWC falla con `import.meta cannot be used outside of module code`. No hace falta `swcMinify: false`, opción que Next.js elimina en la versión 15.
 - El recorte de fondo corre en el navegador y descarga el modelo la primera vez.
 - Render gratis duerme el servicio; la primera petición puede tardar cerca de un minuto.

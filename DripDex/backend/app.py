@@ -14,7 +14,7 @@ from fastapi.responses import Response
 from PIL import Image, ImageEnhance, ImageOps
 from pydantic import BaseModel, Field
 
-app = FastAPI(title='DripDex API', version='1.1.1')
+app = FastAPI(title='DripDex API', version='1.1.2')
 
 # ALLOWED_ORIGINS=* es intencional mientras se depura con previews de Vercel.
 # Para restringir en producción: ALLOWED_ORIGIN_REGEX=https://.*\.vercel\.app
@@ -129,23 +129,49 @@ def interleave(groups: list[list[dict]]) -> list[dict]:
 
 
 # La caché evita gastar cuota al repetir una búsqueda. Los errores no se guardan.
-@lru_cache(maxsize=256)
-def search_serper(description: str) -> list[dict]:
-    """Google Imágenes vía serper.dev: una sola consulta para todas las tiendas."""
-    sites = ' OR '.join(f'site:{d}' for d in STORES.values())
+@lru_cache(maxsize=1024)
+def search_serper_store(description: str, store: str, domain: str) -> list[dict]:
+    # El plan gratuito de Serper rechaza el operador site:, por eso va el nombre
+    # de la tienda en la consulta y el dominio se filtra después.
     r = httpx.post(
         'https://google.serper.dev/images',
         headers={'X-API-KEY': os.environ['SERPER_API_KEY']},
-        json={'q': f'{description} ({sites})', 'gl': 'mx', 'hl': 'es', 'num': 40},
+        json={'q': f'{description} {store}', 'gl': 'mx', 'hl': 'es'},
         timeout=12,
     )
     if r.is_error:
         raise RuntimeError(f'Serper respondió {r.status_code}: {r.text[:300]}')
+    data = r.json()
     rows = [
         {'title': x.get('title'), 'url': x.get('link'), 'image': x.get('imageUrl')}
-        for x in r.json().get('images', [])
+        for x in data.get('images', [])
     ]
-    return interleave([pick_store_rows(rows, *s) for s in STORES.items()])
+    found = pick_store_rows(rows, store, domain)
+    print(
+        f'/search (serper, {store}): {len(found)} de {len(rows)}, '
+        f'créditos {data.get("credits")}',
+        flush=True,
+    )
+    return found
+
+
+def search_serper(description: str) -> list[dict]:
+    """Google Imágenes vía serper.dev, una consulta por tienda."""
+    errors = []
+
+    def one(item):
+        try:
+            return search_serper_store(description, *item)
+        except Exception as e:
+            log_error(f'/search (serper, {item[0]})', e)
+            errors.append(e)
+            return []
+
+    with ThreadPoolExecutor(len(STORES)) as pool:
+        results = interleave(list(pool.map(one, STORES.items())))
+    if not results and errors:
+        raise errors[0]
+    return results
 
 
 def search_text(description: str) -> list[dict]:
